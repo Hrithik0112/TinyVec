@@ -63,14 +63,53 @@ func Open(ctx context.Context, path string) (*DB, error) {
 		conn.Close()
 		return nil, fmt.Errorf("could not enable WAL, SQLite selected %q", journal)
 	}
-	dsn.RawQuery = (url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(5000)"}}).Encode()
-	read, err := sql.Open("sqlite", dsn.String())
+	read, err := openReadPool(dsn)
 	if err != nil {
 		conn.Close()
 		return nil, fmt.Errorf("open read pool: %w", err)
 	}
-	read.SetMaxOpenConns(4)
 	return &DB{conn: conn, read: read}, nil
+}
+
+// OpenReadOnly opens an existing TinyVec database without creating or migrating it.
+func OpenReadOnly(ctx context.Context, path string) (*DB, error) {
+	dsn, err := databaseURI(path)
+	if err != nil {
+		return nil, err
+	}
+	read, err := openReadPool(dsn)
+	if err != nil {
+		return nil, err
+	}
+	var version int
+	if err := read.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		read.Close()
+		return nil, fmt.Errorf("open read-only database: %w", err)
+	}
+	if version != schemaVersion {
+		read.Close()
+		return nil, fmt.Errorf("read-only open requires schema version %d (database is version %d)", schemaVersion, version)
+	}
+	rows, err := read.QueryContext(ctx, collectionInfoSQL+` LIMIT 0`)
+	if err != nil {
+		read.Close()
+		return nil, fmt.Errorf("read collections: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		read.Close()
+		return nil, err
+	}
+	return &DB{conn: read, read: read}, nil
+}
+
+func openReadPool(dsn url.URL) (*sql.DB, error) {
+	dsn.RawQuery = (url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(5000)"}}).Encode()
+	read, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	read.SetMaxOpenConns(4)
+	return read, nil
 }
 
 func databaseURI(path string) (url.URL, error) {
@@ -156,6 +195,9 @@ func migrateFromUnversioned(ctx context.Context, tx *sql.Tx) error {
 
 // Close releases the database connection.
 func (db *DB) Close() error {
+	if db.conn == db.read {
+		return db.read.Close()
+	}
 	return errors.Join(db.read.Close(), db.conn.Close())
 }
 

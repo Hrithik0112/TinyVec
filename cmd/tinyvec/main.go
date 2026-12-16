@@ -39,6 +39,7 @@ Commands:
   vector-index-drop <collection>                Remove a persistent IVF index
   backup <new-file>                             Back up the entire database
   restore <backup-file>                         Restore into the new -db file
+  serve [--port <port>]                         Browse an existing database on localhost
   search <collection> <k> <vector-json> [--where <object-json>] [--filter <expression-json>]
                                                Find the top k matches
   search-batch <collection> <k> <vectors-json>   Query multiple vectors in order
@@ -83,6 +84,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 			return errors.New("restore requires a backup file. Run tinyvec --help")
 		}
 		return tinyvec.Restore(ctx, args[1], *path)
+	}
+	if args[0] == "serve" {
+		return serveDashboard(ctx, *path, args[1:], stdout)
 	}
 	command, err := parseCommand(args[0], args[1:], stdin, stdout)
 	if err != nil {

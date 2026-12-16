@@ -4,3 +4,6 @@
 /tinyvec.db-*
 /demo.db
 /demo.db-*
+/fieldnotes.db
+/fieldnotes.db-*
+/internal/dashboard/frontend/node_modules/
