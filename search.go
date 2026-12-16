@@ -53,6 +53,9 @@ type SearchOptions struct {
 	// Where matches top-level metadata fields against JSON scalar values.
 	// All fields must match. A missing field differs from an explicit null.
 	Where map[string]json.RawMessage
+	// Filter is a JSON predicate or logical expression. When Where is also
+	// specified, a record must satisfy both.
+	Filter json.RawMessage
 }
 
 // SearchWithOptions ranks eligible records by the same order as Search.
@@ -60,11 +63,16 @@ func (db *DB) SearchWithOptions(ctx context.Context, collection string, vector [
 	if k <= 0 {
 		return nil, errors.New("k must be positive")
 	}
-	filter, err := compileMetadataFilter(options.Where)
+	condition, args, err := compileSearchFilter(options)
 	if err != nil {
 		return nil, err
 	}
-	dimension, err := collectionDimension(ctx, db.conn, collection)
+	tx, err := db.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	dimension, err := collectionDimension(ctx, tx, collection)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +80,8 @@ func (db *DB) SearchWithOptions(ctx context.Context, collection string, vector [
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.conn.QueryContext(ctx, `SELECT id, vector, norm, metadata FROM records WHERE collection = ?`, collection)
+	args = append([]any{collection}, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT id, vector, norm, metadata FROM records WHERE collection = ?`+condition, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -85,9 +94,6 @@ func (db *DB) SearchWithOptions(ctx context.Context, collection string, vector [
 	for rows.Next() {
 		if err := rows.Scan(&id, &blob, &storedNorm, &metadata); err != nil {
 			return nil, err
-		}
-		if !filter.matches(metadata) {
-			continue
 		}
 		if len(blob)%4 != 0 || len(blob)/4 != dimension {
 			return nil, fmt.Errorf("record %q has an invalid stored vector", id)

@@ -35,23 +35,14 @@ type Record struct {
 
 // Open opens or creates the database at path.
 func Open(ctx context.Context, path string) (*DB, error) {
-	if path == "" {
-		return nil, errors.New("database path is required")
-	}
-	absPath, err := filepath.Abs(path)
+	dsn, err := databaseURI(path)
 	if err != nil {
 		return nil, err
 	}
-	uriPath := filepath.ToSlash(absPath)
-	if !strings.HasPrefix(uriPath, "/") {
-		uriPath = "/" + uriPath
-	}
-	dsn := url.URL{Scheme: "file", Path: uriPath}
-	options := url.Values{
+	dsn.RawQuery = (url.Values{
 		"_pragma": {"busy_timeout(5000)", "foreign_keys(1)"},
 		"_txlock": {"immediate"},
-	}
-	dsn.RawQuery = options.Encode()
+	}).Encode()
 	conn, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
@@ -64,13 +55,48 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	return &DB{conn: conn}, nil
 }
 
+func databaseURI(path string) (url.URL, error) {
+	if path == "" {
+		return url.URL{}, errors.New("database path is required")
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return url.URL{}, err
+	}
+	uriPath := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	return url.URL{Scheme: "file", Path: uriPath}, nil
+}
+
+const schemaVersion = 1
+
 func initSchema(ctx context.Context, conn *sql.DB) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `
+	var version int
+	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	switch version {
+	case schemaVersion:
+		return tx.Commit()
+	case 0:
+		if err := migrateFromUnversioned(ctx, tx); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unsupported database schema version %d (supported through %d)", version, schemaVersion)
+	}
+	return tx.Commit()
+}
+
+func migrateFromUnversioned(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS collections (
 			name TEXT PRIMARY KEY NOT NULL,
 			dimension INTEGER NOT NULL CHECK (dimension > 0)
@@ -83,11 +109,10 @@ func initSchema(ctx context.Context, conn *sql.DB) error {
 			metadata BLOB,
 			PRIMARY KEY (collection, id)
 		) WITHOUT ROWID;
+		CREATE TABLE metadata_indexes (field BLOB PRIMARY KEY NOT NULL) WITHOUT ROWID;
+		PRAGMA user_version = 1;
 	`)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return err
 }
 
 // Close releases the database connection.
@@ -158,7 +183,12 @@ func recordValues(collection string, dimension int, record Record) ([]any, error
 
 // Upsert inserts a record or replaces its vector and metadata.
 func (db *DB) Upsert(ctx context.Context, collection string, record Record) error {
-	dimension, err := collectionDimension(ctx, db.conn, collection)
+	tx, err := db.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	dimension, err := collectionDimension(ctx, tx, collection)
 	if err != nil {
 		return err
 	}
@@ -166,8 +196,10 @@ func (db *DB) Upsert(ctx context.Context, collection string, record Record) erro
 	if err != nil {
 		return err
 	}
-	_, err = db.conn.ExecContext(ctx, upsertSQL, values...)
-	return err
+	if _, err := tx.ExecContext(ctx, upsertSQL, values...); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Get retrieves a record by ID, including its original embedding.
