@@ -15,6 +15,23 @@ go build -o tinyvec ./cmd/tinyvec
 
 The import prints `3`. The search returns `east` with a score of `1` and `northeast` with a score of about `0.7071`. Each command opens the same database file, so you can run the search again after restarting your terminal.
 
+## Dashboard and documentation
+
+Run `./tinyvec -db demo.db serve` and open `http://127.0.0.1:8080` to inspect collections, browse records, and run searches. The dashboard is embedded in the CLI binary and reads from the existing database.
+
+- [Fieldnotes tutorial](docs/tutorial.md) covers sample data, search modes, and IVF comparisons in the dashboard.
+- [CLI reference](docs/cli.md) lists command syntax and options.
+- [Go API guide](docs/go.md) includes an example and a method index.
+- [Operations](docs/operations.md) covers schema upgrades, backups, and IVF maintenance.
+
+## System design
+
+![Hand-drawn TinyVec architecture showing the React dashboard, CLI, and Go callers above the shared Go engine. Read and write paths connect the engine to a local SQLite database in WAL mode.](docs/images/architecture.png)
+
+The React dashboard sends read-only requests over localhost. The CLI and Go API use the same engine for queries and writes. SQLite stores collections, embeddings, and indexes in one database file. WAL lets readers keep a consistent snapshot while a writer commits. Indexed searches score new and updated vectors from a pending set until the next IVF rebuild.
+
+[Editable Excalidraw diagram](docs/images/architecture.excalidraw)
+
 ## Records and queries
 
 Each collection has a fixed vector dimension and distance metric. The default is `cosine`. Pass `dot` or `euclidean` as the final argument to `create` to select another metric. Existing collections retain cosine. Search ranks higher scores first. The score is cosine similarity, the dot product, or negative Euclidean distance, respectively. `info` reports the collection's metric.

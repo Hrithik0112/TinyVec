@@ -1,0 +1,8 @@
+{"id":"01-quickstart","vector":[1,0,0],"text":"The TinyVec quickstart covers creating collections and running your first query.","metadata":{"category":"guide","title":"Quickstart","year":2025}}
+{"id":"02-metadata-filters","vector":[1,0.2,0],"text":"Metadata filters narrow a vector search by category, numeric range, or field existence.","metadata":{"category":"guide","title":"Metadata filters","year":2025}}
+{"id":"03-distance-metrics","vector":[0.8,0.4,0],"text":"Choose cosine, dot product, or Euclidean distance for your collection.","metadata":{"category":"reference","title":"Distance metrics","year":2025}}
+{"id":"04-backup-restore","vector":[0,1,0.1],"text":"Back up and restore a SQLite snapshot to preserve collections and indexes.","metadata":{"category":"operations","title":"Backup and restore","year":2026}}
+{"id":"05-ivf-clusters","vector":[0.7,0.7,0],"text":"An IVF index groups vectors into clusters. Probe more clusters to improve recall.","metadata":{"category":"reference","title":"IVF clusters","year":2026}}
+{"id":"06-query-latency","vector":[0.2,0.9,0.1],"text":"Measure query latency with a representative workload and record the number of probes.","metadata":{"category":"operations","title":"Query latency","year":2026}}
+{"id":"07-keyword-search","vector":[0.55,0.1,0.6],"text":"FTS5 keyword search ranks records with BM25.","metadata":{"category":"guide","title":"Keyword search","year":2026}}
+{"id":"08-hybrid-ranking","vector":[0.65,0.15,0.55],"text":"Hybrid search combines BM25 keyword retrieval with exact vector ranking.","metadata":{"category":"guide","title":"Hybrid ranking","year":2026}}
