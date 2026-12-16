@@ -1,0 +1,3 @@
+{"id":"east","vector":[1,0,0],"metadata":{"label":"East"}}
+{"id":"northeast","vector":[1,1,0],"metadata":{"label":"Northeast"}}
+{"id":"west","vector":[-1,0,0],"metadata":{"label":"West"}}
