@@ -33,7 +33,7 @@ func (db *DB) ExportJSONL(ctx context.Context, collection string, destination io
 		if !id.Valid {
 			break
 		}
-		vector, err := decodeVector(id.String, blob, dimension)
+		vector, err := decodeVector(id.String, blob, dimension, nil)
 		if err != nil {
 			return count, err
 		}

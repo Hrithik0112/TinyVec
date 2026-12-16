@@ -1,8 +1,10 @@
 package tinyvec
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -77,28 +79,32 @@ func (db *DB) SearchWithOptions(ctx context.Context, collection string, vector [
 	defer rows.Close()
 
 	matches := make(matchHeap, 0)
+	var id string
+	var blob, metadata sql.RawBytes
+	var storedNorm float64
 	for rows.Next() {
-		var candidate Match
-		var blob, metadata []byte
-		var storedNorm float64
-		if err := rows.Scan(&candidate.ID, &blob, &storedNorm, &metadata); err != nil {
+		if err := rows.Scan(&id, &blob, &storedNorm, &metadata); err != nil {
 			return nil, err
 		}
 		if !filter.matches(metadata) {
 			continue
 		}
 		if len(blob)%4 != 0 || len(blob)/4 != dimension {
-			return nil, fmt.Errorf("record %q has an invalid stored vector", candidate.ID)
+			return nil, fmt.Errorf("record %q has an invalid stored vector", id)
 		}
 		var dot float64
 		for i, component := range vector {
 			dot += float64(component) * float64(decodeComponent(blob[i*4:]))
 		}
-		candidate.Score = max(-1, min(1, dot/(norm*storedNorm)))
-		candidate.Metadata = metadata
+		score := max(-1, min(1, dot/(norm*storedNorm)))
+		if len(matches) == k && !scoreRanksBefore(score, id, matches[0]) {
+			continue
+		}
+		// RawBytes may be reused by the next call to Next or Scan.
+		candidate := Match{ID: id, Score: score, Metadata: bytes.Clone(metadata)}
 		if len(matches) < k {
 			heap.Push(&matches, candidate)
-		} else if ranksBefore(candidate, matches[0]) {
+		} else {
 			matches[0] = candidate
 			heap.Fix(&matches, 0)
 		}
@@ -129,10 +135,14 @@ func vectorNorm(vector []float32, dimension int) (float64, error) {
 }
 
 func ranksBefore(a, b Match) bool {
-	if a.Score == b.Score {
-		return a.ID < b.ID
+	return scoreRanksBefore(a.Score, a.ID, b)
+}
+
+func scoreRanksBefore(score float64, id string, b Match) bool {
+	if score == b.Score {
+		return id < b.ID
 	}
-	return a.Score > b.Score
+	return score > b.Score
 }
 
 // The lowest-ranked match stays at the root so it can be replaced in O(log k).
