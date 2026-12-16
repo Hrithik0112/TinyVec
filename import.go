@@ -18,7 +18,7 @@ func (db *DB) ImportJSONL(ctx context.Context, collection string, source io.Read
 		return 0, err
 	}
 	defer tx.Rollback()
-	dimension, err := collectionDimension(ctx, tx, collection)
+	config, err := getCollectionConfig(ctx, tx, collection)
 	if err != nil {
 		return 0, err
 	}
@@ -43,7 +43,7 @@ func (db *DB) ImportJSONL(ctx context.Context, collection string, source io.Read
 			if err := json.Unmarshal(line, &record); err != nil {
 				return 0, fmt.Errorf("line %d: %w", lineNumber, err)
 			}
-			values, err := recordValues(collection, dimension, record)
+			values, err := recordValues(collection, config, record)
 			if err != nil {
 				return 0, fmt.Errorf("line %d: %w", lineNumber, err)
 			}

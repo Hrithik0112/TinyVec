@@ -17,7 +17,7 @@ import (
 const usage = `Usage: tinyvec [-db path] <command>
 
 Commands:
-  create <collection> <dimension>               Create a collection
+  create <collection> <dimension> [metric]      Create a collection (cosine, dot, euclidean)
   collections                                  List collections
   info <collection>                            Show dimension and record count
   rename <collection> <new-name>                 Rename a collection
@@ -26,15 +26,29 @@ Commands:
   upsert <collection> <record-json>             Insert or replace a record
   get <collection> <id>                         Read a record
   delete <collection> <id>                      Delete a record
+  upsert-batch <collection> <records-json>       Upsert an array atomically
+  get-batch <collection> <ids-json>              Fetch an array of IDs in order
+  delete-batch <collection> <ids-json>           Delete an array of IDs atomically
   import <collection> <file|->                   Import JSONL (use - for stdin)
   export <collection>                           Export JSONL to stdout
   index-create <field>                          Index a metadata field
   index-drop <field>                            Remove a metadata index
   indexes                                      List indexed metadata fields
+  vector-index-build <collection> <clusters>    Build or rebuild a persistent IVF index
+  vector-index-info <collection>                Show clusters and pending writes
+  vector-index-drop <collection>                Remove a persistent IVF index
   backup <new-file>                             Back up the entire database
   restore <backup-file>                         Restore into the new -db file
   search <collection> <k> <vector-json> [--where <object-json>] [--filter <expression-json>]
                                                Find the top k matches
+  search-batch <collection> <k> <vectors-json>   Query multiple vectors in order
+  search-indexed <collection> <k> <vector-json> <probes>
+                                               Search selected IVF clusters and pending writes
+  search-text <collection> <k> <fts-query>       Search record text with BM25
+  search-hybrid <collection> <k> <vector-json> <fts-query>
+                                               Combine vector and keyword rankings
+
+All search commands accept trailing --where and --filter options.
 
 The default database path is tinyvec.db.
 `
@@ -97,12 +111,17 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 	switch name {
 	case "collections", "indexes":
 		argCount = 0
-	case "info", "export", "drop", "index-create", "index-drop", "backup":
+	case "info", "export", "drop", "index-create", "index-drop", "backup", "vector-index-drop", "vector-index-info":
 		argCount = 1
-	case "create", "upsert", "get", "delete", "import", "rename":
+	case "upsert", "get", "delete", "import", "rename", "upsert-batch", "get-batch", "delete-batch", "vector-index-build":
 		argCount = 2
-	case "search":
-		return parseSearchCommand(args, stdout)
+	case "create":
+		argCount = 2
+		if len(args) == 3 {
+			argCount = 3
+		}
+	case "search", "search-batch", "search-indexed", "search-text", "search-hybrid":
+		return parseSearchCommand(name, args, stdout)
 	default:
 		return nil, fmt.Errorf("unknown command %q. Run tinyvec --help", name)
 	}
@@ -135,8 +154,12 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 		if err != nil || dimension <= 0 {
 			return nil, errors.New("dimension must be a positive integer")
 		}
+		metric := tinyvec.MetricCosine
+		if len(args) == 3 {
+			metric = tinyvec.Metric(args[2])
+		}
 		return func(ctx context.Context, db *tinyvec.DB) error {
-			return db.CreateCollection(ctx, collection, dimension)
+			return db.CreateCollectionWithMetric(ctx, collection, dimension, metric)
 		}, nil
 	case "rename":
 		return func(ctx context.Context, db *tinyvec.DB) error {
@@ -153,6 +176,26 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 	case "index-drop":
 		return func(ctx context.Context, db *tinyvec.DB) error {
 			return db.DropMetadataIndex(ctx, args[0])
+		}, nil
+	case "vector-index-build":
+		clusters, err := strconv.Atoi(args[1])
+		if err != nil || clusters <= 0 {
+			return nil, errors.New("clusters must be a positive integer")
+		}
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			return db.BuildVectorIndex(ctx, collection, clusters)
+		}, nil
+	case "vector-index-drop":
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			return db.DropVectorIndex(ctx, collection)
+		}, nil
+	case "vector-index-info":
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			info, err := db.VectorIndexInfo(ctx, collection)
+			if err != nil {
+				return err
+			}
+			return encoder.Encode(info)
 		}, nil
 	case "backup":
 		return func(ctx context.Context, db *tinyvec.DB) error {
@@ -186,6 +229,29 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 		return func(ctx context.Context, db *tinyvec.DB) error {
 			return db.Delete(ctx, collection, args[1])
 		}, nil
+	case "upsert-batch":
+		records, err := decodeArray[tinyvec.Record](args[1])
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			return db.UpsertBatch(ctx, collection, records)
+		}, nil
+	case "get-batch", "delete-batch":
+		ids, err := decodeArray[string](args[1])
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			if name == "delete-batch" {
+				return db.DeleteBatch(ctx, collection, ids)
+			}
+			records, err := db.GetBatch(ctx, collection, ids)
+			if err != nil {
+				return err
+			}
+			return encoder.Encode(records)
+		}, nil
 	case "import":
 		argument := args[1]
 		return func(ctx context.Context, db *tinyvec.DB) error {
@@ -215,53 +281,114 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 	}
 }
 
-func parseSearchCommand(args []string, stdout io.Writer) (operation, error) {
-	if len(args) < 3 {
-		return nil, errors.New("search requires a collection, k, and a vector. Run tinyvec --help")
+func decodeArray[T any](raw string) ([]T, error) {
+	var result []T
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		return nil, fmt.Errorf("invalid JSON array: %w", err)
 	}
+	if result == nil {
+		return nil, errors.New("expected a JSON array")
+	}
+	return result, nil
+}
+
+func parseSearchCommand(name string, args []string, stdout io.Writer) (operation, error) {
+	positional := 3
+	if name == "search-indexed" || name == "search-hybrid" {
+		positional = 4
+	}
+	if len(args) < positional {
+		return nil, fmt.Errorf("invalid arguments for %q. Run tinyvec --help", name)
+	}
+	collection := args[0]
 	k, err := strconv.Atoi(args[1])
 	if err != nil || k <= 0 {
 		return nil, errors.New("k must be a positive integer")
 	}
+	options, err := parseSearchOptions(args[positional:])
+	if err != nil {
+		return nil, err
+	}
+	encoder := json.NewEncoder(stdout)
+	if name == "search-batch" {
+		vectors, err := decodeArray[tinyvec.Vector](args[2])
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			matches, err := db.SearchBatch(ctx, collection, vectors, k, options)
+			if err != nil {
+				return err
+			}
+			return encoder.Encode(matches)
+		}, nil
+	}
+	var query string
 	var vector tinyvec.Vector
-	if err := json.Unmarshal([]byte(args[2]), &vector); err != nil {
+	if name == "search-text" {
+		query = args[2]
+	} else if err := json.Unmarshal([]byte(args[2]), &vector); err != nil {
 		return nil, fmt.Errorf("invalid vector JSON: %w", err)
 	}
+	var probes int
+	if name == "search-indexed" {
+		probes, err = strconv.Atoi(args[3])
+		if err != nil || probes <= 0 {
+			return nil, errors.New("probes must be a positive integer")
+		}
+	} else if name == "search-hybrid" {
+		query = args[3]
+	}
+	return func(ctx context.Context, db *tinyvec.DB) error {
+		var matches []tinyvec.Match
+		var err error
+		switch name {
+		case "search-indexed":
+			matches, err = db.SearchIndexed(ctx, collection, vector, k, probes, options)
+		case "search-text":
+			matches, err = db.SearchText(ctx, collection, query, k, options)
+		case "search-hybrid":
+			matches, err = db.SearchHybrid(ctx, collection, query, vector, k, options)
+		default:
+			matches, err = db.SearchWithOptions(ctx, collection, vector, k, options)
+		}
+		if err != nil {
+			return err
+		}
+		return encoder.Encode(matches)
+	}, nil
+}
+
+func parseSearchOptions(flags []string) (tinyvec.SearchOptions, error) {
 	var options tinyvec.SearchOptions
-	for flags := args[3:]; len(flags) > 0; flags = flags[2:] {
+	for ; len(flags) > 0; flags = flags[2:] {
 		if len(flags) < 2 {
-			return nil, fmt.Errorf("missing value for %q", flags[0])
+			return options, fmt.Errorf("missing value for %q", flags[0])
 		}
 		switch flags[0] {
 		case "--where":
 			if options.Where != nil {
-				return nil, errors.New("--where can only be specified once")
+				return options, errors.New("--where can only be specified once")
 			}
 			if err := json.Unmarshal([]byte(flags[1]), &options.Where); err != nil {
-				return nil, fmt.Errorf("invalid --where JSON: %w", err)
+				return options, fmt.Errorf("invalid --where JSON: %w", err)
 			}
 			if options.Where == nil {
-				return nil, errors.New("--where must be a JSON object")
+				return options, errors.New("--where must be a JSON object")
 			}
 		case "--filter":
 			if options.Filter != nil {
-				return nil, errors.New("--filter can only be specified once")
+				return options, errors.New("--filter can only be specified once")
 			}
 			options.Filter = json.RawMessage(flags[1])
 			if !json.Valid(options.Filter) {
-				return nil, errors.New("invalid --filter JSON")
+				return options, errors.New("invalid --filter JSON")
 			}
 		default:
-			return nil, fmt.Errorf("unknown search option %q", flags[0])
+			return options, fmt.Errorf("unknown search option %q", flags[0])
 		}
 	}
-	return func(ctx context.Context, db *tinyvec.DB) error {
-		matches, err := db.SearchWithOptions(ctx, args[0], vector, k, options)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(stdout).Encode(matches)
-	}, nil
+	return options, nil
 }
 
 func parseListCommand(args []string, stdout io.Writer) (operation, error) {

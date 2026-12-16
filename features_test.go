@@ -70,7 +70,7 @@ func TestCollectionInspectionAndExportRoundTrip(t *testing.T) {
 	if _, err := db.ImportJSONL(ctx, "docs", strings.NewReader(input)); err != nil {
 		t.Fatal(err)
 	}
-	want := []tinyvec.CollectionInfo{{Name: "docs", Dimension: 2, RecordCount: 3}, {Name: "empty", Dimension: 2}}
+	want := []tinyvec.CollectionInfo{{Name: "docs", Metric: tinyvec.MetricCosine, Dimension: 2, RecordCount: 3}, {Name: "empty", Metric: tinyvec.MetricCosine, Dimension: 2}}
 	if infos, err := db.ListCollections(ctx); err != nil || !reflect.DeepEqual(infos, want) {
 		t.Fatalf("list returned %+v, %v", infos, err)
 	}

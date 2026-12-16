@@ -24,6 +24,7 @@ var (
 // DB is a local vector database backed by a SQLite file.
 type DB struct {
 	conn *sql.DB
+	read *sql.DB
 }
 
 // Record contains an embedding and optional JSON metadata.
@@ -31,6 +32,7 @@ type Record struct {
 	ID       string          `json:"id"`
 	Vector   Vector          `json:"vector"`
 	Metadata json.RawMessage `json:"metadata,omitempty"`
+	Text     string          `json:"text,omitempty"`
 }
 
 // Open opens or creates the database at path.
@@ -52,7 +54,23 @@ func Open(ctx context.Context, path string) (*DB, error) {
 		conn.Close()
 		return nil, fmt.Errorf("initialize database: %w", err)
 	}
-	return &DB{conn: conn}, nil
+	var journal string
+	if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode = WAL`).Scan(&journal); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("enable WAL: %w", err)
+	}
+	if journal != "wal" {
+		conn.Close()
+		return nil, fmt.Errorf("could not enable WAL, SQLite selected %q", journal)
+	}
+	dsn.RawQuery = (url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(5000)"}}).Encode()
+	read, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("open read pool: %w", err)
+	}
+	read.SetMaxOpenConns(4)
+	return &DB{conn: conn, read: read}, nil
 }
 
 func databaseURI(path string) (url.URL, error) {
@@ -70,27 +88,48 @@ func databaseURI(path string) (url.URL, error) {
 	return url.URL{Scheme: "file", Path: uriPath}, nil
 }
 
-const schemaVersion = 1
+const schemaVersion = 4
 
 func initSchema(ctx context.Context, conn *sql.DB) error {
+	var version int
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version == schemaVersion {
+		return nil
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var version int
 	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	switch version {
-	case schemaVersion:
-		return tx.Commit()
-	case 0:
+	if version < 0 || version > schemaVersion {
+		return fmt.Errorf("unsupported database schema version %d (supported through %d)", version, schemaVersion)
+	}
+	if version == 0 {
 		if err := migrateFromUnversioned(ctx, tx); err != nil {
 			return err
 		}
-	default:
-		return fmt.Errorf("unsupported database schema version %d (supported through %d)", version, schemaVersion)
+	}
+	if version < 2 {
+		if _, err := tx.ExecContext(ctx, `
+			ALTER TABLE collections ADD COLUMN metric TEXT NOT NULL DEFAULT 'cosine' CHECK (metric IN ('cosine', 'dot', 'euclidean'));
+			PRAGMA user_version = 2;`); err != nil {
+			return err
+		}
+	}
+	if version < 3 {
+		if _, err := tx.ExecContext(ctx, annSchema); err != nil {
+			return err
+		}
+	}
+	if version < 4 {
+		if _, err := tx.ExecContext(ctx, textSchema); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -117,20 +156,28 @@ func migrateFromUnversioned(ctx context.Context, tx *sql.Tx) error {
 
 // Close releases the database connection.
 func (db *DB) Close() error {
-	return db.conn.Close()
+	return errors.Join(db.read.Close(), db.conn.Close())
 }
 
 // CreateCollection creates a named collection with a fixed vector dimension.
 func (db *DB) CreateCollection(ctx context.Context, name string, dimension int) error {
+	return db.CreateCollectionWithMetric(ctx, name, dimension, MetricCosine)
+}
+
+// CreateCollectionWithMetric creates a collection with a fixed dimension and metric.
+func (db *DB) CreateCollectionWithMetric(ctx context.Context, name string, dimension int, metric Metric) error {
 	if strings.TrimSpace(name) == "" {
 		return errors.New("collection name is required")
 	}
 	if dimension <= 0 {
 		return errors.New("dimension must be positive")
 	}
+	if metric != MetricCosine && metric != MetricDot && metric != MetricEuclidean {
+		return fmt.Errorf("unknown distance metric %q", metric)
+	}
 	result, err := db.conn.ExecContext(ctx, `
-		INSERT INTO collections (name, dimension) VALUES (?, ?)
-		ON CONFLICT (name) DO NOTHING`, name, dimension)
+		INSERT INTO collections (name, dimension, metric) VALUES (?, ?, ?)
+		ON CONFLICT (name) DO NOTHING`, name, dimension, metric)
 	if err != nil {
 		return err
 	}
@@ -146,72 +193,80 @@ type queryRower interface {
 }
 
 func collectionDimension(ctx context.Context, conn queryRower, name string) (int, error) {
-	var dimension int
-	err := conn.QueryRowContext(ctx, `SELECT dimension FROM collections WHERE name = ?`, name).Scan(&dimension)
+	config, err := getCollectionConfig(ctx, conn, name)
+	return config.dimension, err
+}
+
+type collectionConfig struct {
+	dimension int
+	metric    Metric
+}
+
+func getCollectionConfig(ctx context.Context, conn queryRower, name string) (collectionConfig, error) {
+	var config collectionConfig
+	err := conn.QueryRowContext(ctx, `SELECT dimension, metric FROM collections WHERE name = ?`, name).Scan(&config.dimension, &config.metric)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("%w: %q", ErrCollectionNotFound, name)
+		return collectionConfig{}, fmt.Errorf("%w: %q", ErrCollectionNotFound, name)
 	}
-	return dimension, err
+	return config, err
 }
 
 const upsertSQL = `
-	INSERT INTO records (collection, id, vector, norm, metadata) VALUES (?, ?, ?, ?, ?)
+	INSERT INTO records (collection, id, vector, norm, metadata, text) VALUES (?, ?, ?, ?, ?, ?)
 	ON CONFLICT (collection, id) DO UPDATE
-	SET vector = excluded.vector, norm = excluded.norm, metadata = excluded.metadata`
+	SET vector = excluded.vector, norm = excluded.norm, metadata = excluded.metadata, text = excluded.text`
 
-func recordValues(collection string, dimension int, record Record) ([]any, error) {
+func recordValues(collection string, config collectionConfig, record Record) ([]any, error) {
 	if strings.TrimSpace(record.ID) == "" {
 		return nil, errors.New("record ID is required")
 	}
 	if len(record.Metadata) > 0 && !json.Valid(record.Metadata) {
 		return nil, errors.New("metadata must be valid JSON")
 	}
-	norm, err := vectorNorm(record.Vector, dimension)
+	norm, err := config.norm(record.Vector)
 	if err != nil {
 		return nil, err
 	}
-	vector := make([]byte, 0, len(record.Vector)*4)
-	for _, value := range record.Vector {
-		vector = binary.LittleEndian.AppendUint32(vector, math.Float32bits(value))
+	if norm == 0 {
+		// Preserve the legacy positive norm constraint. Dot and Euclidean search
+		// do not use the stored norm.
+		norm = 1
 	}
 	var metadata []byte
 	if len(record.Metadata) > 0 {
 		metadata = record.Metadata
 	}
-	return []any{collection, record.ID, vector, norm, metadata}, nil
+	return []any{collection, record.ID, encodeVector(record.Vector), norm, metadata, record.Text}, nil
+}
+
+func encodeVector(vector []float32) []byte {
+	blob := make([]byte, 0, len(vector)*4)
+	for _, value := range vector {
+		blob = binary.LittleEndian.AppendUint32(blob, math.Float32bits(value))
+	}
+	return blob
 }
 
 // Upsert inserts a record or replaces its vector and metadata.
 func (db *DB) Upsert(ctx context.Context, collection string, record Record) error {
-	tx, err := db.conn.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	dimension, err := collectionDimension(ctx, tx, collection)
-	if err != nil {
-		return err
-	}
-	values, err := recordValues(collection, dimension, record)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, upsertSQL, values...); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return db.UpsertBatch(ctx, collection, []Record{record})
 }
 
 // Get retrieves a record by ID, including its original embedding.
 func (db *DB) Get(ctx context.Context, collection, id string) (Record, error) {
+	return getRecord(ctx, db.read, collection, id)
+}
+
+func getRecord(ctx context.Context, conn queryRower, collection, id string) (Record, error) {
 	var blob, metadata []byte
 	var dimension int
-	err := db.conn.QueryRowContext(ctx, `
-		SELECT r.vector, r.metadata, c.dimension
+	var text string
+	err := conn.QueryRowContext(ctx, `
+		SELECT r.vector, r.metadata, c.dimension, r.text
 		FROM records AS r JOIN collections AS c ON c.name = r.collection
-		WHERE r.collection = ? AND r.id = ?`, collection, id).Scan(&blob, &metadata, &dimension)
+		WHERE r.collection = ? AND r.id = ?`, collection, id).Scan(&blob, &metadata, &dimension, &text)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Record{}, db.missingRecord(ctx, collection, id)
+		return Record{}, missingRecord(ctx, conn, collection, id)
 	}
 	if err != nil {
 		return Record{}, err
@@ -220,7 +275,7 @@ func (db *DB) Get(ctx context.Context, collection, id string) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	return Record{ID: id, Vector: vector, Metadata: metadata}, nil
+	return Record{ID: id, Vector: vector, Metadata: metadata, Text: text}, nil
 }
 
 func decodeVector(id string, blob []byte, dimension int, vector Vector) (Vector, error) {
@@ -239,19 +294,11 @@ func decodeVector(id string, blob []byte, dimension int, vector Vector) (Vector,
 
 // Delete removes a record by ID.
 func (db *DB) Delete(ctx context.Context, collection, id string) error {
-	result, err := db.conn.ExecContext(ctx, `DELETE FROM records WHERE collection = ? AND id = ?`, collection, id)
-	if err != nil {
-		return err
-	}
-	count, err := result.RowsAffected()
-	if err == nil && count == 0 {
-		return db.missingRecord(ctx, collection, id)
-	}
-	return err
+	return db.DeleteBatch(ctx, collection, []string{id})
 }
 
-func (db *DB) missingRecord(ctx context.Context, collection, id string) error {
-	if _, err := collectionDimension(ctx, db.conn, collection); err != nil {
+func missingRecord(ctx context.Context, conn queryRower, collection, id string) error {
+	if _, err := collectionDimension(ctx, conn, collection); err != nil {
 		return err
 	}
 	return fmt.Errorf("%w: %q in collection %q", ErrRecordNotFound, id, collection)
