@@ -28,7 +28,7 @@ func (db *DB) ListRecords(ctx context.Context, collection, after string, limit i
 	if limit <= 0 {
 		return RecordPage{}, errors.New("limit must be positive")
 	}
-	rows, err := db.conn.QueryContext(ctx, `
+	rows, err := db.read.QueryContext(ctx, `
 		SELECT r.id, r.metadata
 		FROM collections AS c LEFT JOIN records AS r ON r.collection = c.name AND r.id > ?
 		WHERE c.name = ? ORDER BY r.id`, after, collection)

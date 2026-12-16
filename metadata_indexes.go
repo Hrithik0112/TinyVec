@@ -44,7 +44,7 @@ func (db *DB) changeMetadataIndex(ctx context.Context, field string, create bool
 
 // ListMetadataIndexes returns indexed field names in ascending byte order.
 func (db *DB) ListMetadataIndexes(ctx context.Context) ([]string, error) {
-	rows, err := db.conn.QueryContext(ctx, `SELECT field FROM metadata_indexes ORDER BY field`)
+	rows, err := db.read.QueryContext(ctx, `SELECT field FROM metadata_indexes ORDER BY field`)
 	if err != nil {
 		return nil, err
 	}

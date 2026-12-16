@@ -35,7 +35,7 @@ func (v *Vector) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Match is a record's ID, cosine similarity score, and optional metadata.
+// Match is a record's ID, search score, and optional metadata. Higher scores rank first.
 type Match struct {
 	ID       string          `json:"id"`
 	Score    float64         `json:"score"`
@@ -43,7 +43,7 @@ type Match struct {
 }
 
 // Search scores every record in the collection and returns up to k matches,
-// ordered by decreasing cosine similarity and then by ascending ID.
+// ordered by decreasing score and then by ascending ID.
 func (db *DB) Search(ctx context.Context, collection string, vector []float32, k int) ([]Match, error) {
 	return db.SearchWithOptions(ctx, collection, vector, k, SearchOptions{})
 }
@@ -63,25 +63,43 @@ func (db *DB) SearchWithOptions(ctx context.Context, collection string, vector [
 	if k <= 0 {
 		return nil, errors.New("k must be positive")
 	}
-	condition, args, err := compileSearchFilter(options)
-	if err != nil {
-		return nil, err
-	}
-	tx, err := db.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := db.read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	dimension, err := collectionDimension(ctx, tx, collection)
+	config, err := getCollectionConfig(ctx, tx, collection)
 	if err != nil {
 		return nil, err
 	}
-	norm, err := vectorNorm(vector, dimension)
+	return searchExact(ctx, tx, collection, config, vector, k, options)
+}
+
+func searchExact(ctx context.Context, tx *sql.Tx, collection string, config collectionConfig, vector []float32, k int, options SearchOptions) ([]Match, error) {
+	query, args, err := exactSearchQuery(collection, options)
 	if err != nil {
 		return nil, err
 	}
-	args = append([]any{collection}, args...)
-	rows, err := tx.QueryContext(ctx, `SELECT id, vector, norm, metadata FROM records WHERE collection = ?`+condition, args...)
+	return searchVectors(ctx, tx, config, vector, k, query, args)
+}
+
+func exactSearchQuery(collection string, options SearchOptions) (string, []any, error) {
+	condition, args, err := compileSearchFilter(options)
+	if err != nil {
+		return "", nil, err
+	}
+	return `SELECT id, vector, norm, metadata FROM records WHERE collection = ?` + condition, append([]any{collection}, args...), nil
+}
+
+func searchVectors(ctx context.Context, tx *sql.Tx, config collectionConfig, vector []float32, k int, query string, args []any) ([]Match, error) {
+	if k <= 0 {
+		return nil, errors.New("k must be positive")
+	}
+	norm, err := config.norm(vector)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -95,14 +113,10 @@ func (db *DB) SearchWithOptions(ctx context.Context, collection string, vector [
 		if err := rows.Scan(&id, &blob, &storedNorm, &metadata); err != nil {
 			return nil, err
 		}
-		if len(blob)%4 != 0 || len(blob)/4 != dimension {
+		if len(blob)%4 != 0 || len(blob)/4 != config.dimension {
 			return nil, fmt.Errorf("record %q has an invalid stored vector", id)
 		}
-		var dot float64
-		for i, component := range vector {
-			dot += float64(component) * float64(decodeComponent(blob[i*4:]))
-		}
-		score := max(-1, min(1, dot/(norm*storedNorm)))
+		score := config.metric.score(vector, norm, blob, storedNorm)
 		if len(matches) == k && !scoreRanksBefore(score, id, matches[0]) {
 			continue
 		}
@@ -123,8 +137,12 @@ func (db *DB) SearchWithOptions(ctx context.Context, collection string, vector [
 }
 
 func vectorNorm(vector []float32, dimension int) (float64, error) {
-	if len(vector) != dimension {
-		return 0, fmt.Errorf("expected %d vector components, got %d", dimension, len(vector))
+	return (collectionConfig{dimension: dimension, metric: MetricCosine}).norm(vector)
+}
+
+func (config collectionConfig) norm(vector []float32) (float64, error) {
+	if len(vector) != config.dimension {
+		return 0, fmt.Errorf("expected %d vector components, got %d", config.dimension, len(vector))
 	}
 	var squares float64
 	for i, component := range vector {
@@ -134,7 +152,7 @@ func vectorNorm(vector []float32, dimension int) (float64, error) {
 		}
 		squares += value * value
 	}
-	if squares == 0 {
+	if squares == 0 && config.metric == MetricCosine {
 		return 0, errors.New("cosine similarity requires a nonzero vector")
 	}
 	return math.Sqrt(squares), nil

@@ -28,15 +28,19 @@ type approxRecord struct {
 // BuildApproxIndex creates an independent snapshot of a collection. Closing the
 // database does not affect a built index.
 func (db *DB) BuildApproxIndex(ctx context.Context, collection string) (*ApproxIndex, error) {
-	tx, err := db.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := db.read.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	dimension, err := collectionDimension(ctx, tx, collection)
+	config, err := getCollectionConfig(ctx, tx, collection)
 	if err != nil {
 		return nil, err
 	}
+	if config.metric != MetricCosine {
+		return nil, errors.New("8-bit approximate snapshots require a cosine collection")
+	}
+	dimension := config.dimension
 	rows, err := tx.QueryContext(ctx, `SELECT id, vector, metadata FROM records WHERE collection = ?`, collection)
 	if err != nil {
 		return nil, err

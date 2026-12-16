@@ -1,6 +1,6 @@
 # TinyVec
 
-TinyVec is a local vector database written in Go for learning and experimentation. It stores your embeddings in a SQLite file and ranks them by exact cosine similarity.
+TinyVec is a local vector database written in Go for learning and experimentation. It stores embeddings in SQLite and supports exact, indexed, keyword, and hybrid search.
 
 ## Quick start
 
@@ -17,7 +17,9 @@ The import prints `3`. The search returns `east` with a score of `1` and `northe
 
 ## Records and queries
 
-Each collection has a fixed vector dimension. Record IDs are unique within a collection, and records can carry any valid JSON as metadata. Upserting an existing ID replaces its vector and metadata.
+Each collection has a fixed vector dimension and distance metric. The default is `cosine`. Pass `dot` or `euclidean` as the final argument to `create` to select another metric. Existing collections retain cosine. Search ranks higher scores first. The score is cosine similarity, the dot product, or negative Euclidean distance, respectively. `info` reports the collection's metric.
+
+Record IDs are unique within a collection. Records can carry any valid JSON as metadata and an optional `text` string for keyword search. Upserting an existing ID replaces all its record fields.
 
 ```sh
 ./tinyvec -db demo.db upsert directions '{"id":"north","vector":[0,1,0],"metadata":{"label":"North"}}'
@@ -27,7 +29,7 @@ Each collection has a fixed vector dimension. Record IDs are unique within a col
 
 `import` reads one JSON record per nonblank line. Pass `-` as the filename to read from stdin. If any line fails, the entire import rolls back. The count includes repeated IDs when they occur in the input.
 
-By default, `search` scores every record in the collection and returns up to `k` matches with their IDs, scores, and metadata. Higher scores rank first, and ties are sorted by ID. Vectors must have the collection's dimension, contain only finite numbers, and have at least one nonzero component. Both `k` and collection dimensions must be positive.
+By default, `search` scores every record in the collection and returns up to `k` matches with IDs, scores, and metadata. Ties are sorted by ID. Vectors must have the collection's dimension and contain only finite numbers. Cosine also requires a nonzero vector. Both `k` and collection dimensions must be positive.
 
 Use `--where` to restrict which records are scored. Every field in the filter object must match a top-level metadata field. Filter values can be strings, numbers, booleans, or `null`. Numbers compare by numeric value, and a `null` filter matches only an explicit JSON `null`. An empty filter matches all records.
 
@@ -49,11 +51,45 @@ Create indexes for top-level metadata fields you filter on frequently. An index 
 ./tinyvec -db demo.db index-drop label
 ```
 
+### Batch operations
+
+Batch upserts and deletes run atomically. The last upsert wins when an ID repeats. Repeated delete IDs are ignored, and a missing ID rolls back the batch. Batch fetch and search return results in request order from one database snapshot. A batch fetch with any missing ID returns an error.
+
+```sh
+./tinyvec -db demo.db upsert-batch directions '[{"id":"south","vector":[0,-1,0],"text":"Due south"}]'
+./tinyvec -db demo.db get-batch directions '["south","east"]'
+./tinyvec -db demo.db search-batch directions 2 '[[1,0,0],[0,-1,0]]'
+./tinyvec -db demo.db delete-batch directions '["south"]'
+```
+
+### Persistent vector index
+
+The IVF index groups vectors into clusters stored in SQLite. `search-indexed` takes a probe count and scores candidates from the closest clusters with the collection's exact metric. Searching more clusters can improve recall. Probing every cluster produces the exact filtered results. Dot-product collections route through Euclidean clusters and rank candidates by dot product.
+
+```sh
+./tinyvec -db demo.db vector-index-build directions 2
+./tinyvec -db demo.db vector-index-info directions
+./tinyvec -db demo.db search-indexed directions 2 '[1,0,0]' 1
+./tinyvec -db demo.db vector-index-drop directions
+```
+
+Builds accept 1 to 256 clusters and require at least one record. TinyVec searches newly inserted and changed vectors immediately in a pending set. Rebuilding reassigns those records to clusters. Deletions take effect when committed. A search with a small probe count can return fewer than `k` matching records, especially with a selective filter.
+
+### Keyword and hybrid search
+
+SQLite FTS5 indexes each record's `text`. Keyword queries use BM25 and accept FTS5 syntax, including quoted phrases. Hybrid queries combine keyword and exact vector rankings using reciprocal rank fusion over the top 50 candidates from each branch, or `k` per branch when `k` is higher. Both branches use the same metadata filters.
+
+```sh
+./tinyvec -db demo.db upsert directions '{"id":"east","vector":[1,0,0],"metadata":{"label":"East"},"text":"Due east along the horizon"}'
+./tinyvec -db demo.db search-text directions 2 '"due east"'
+./tinyvec -db demo.db search-hybrid directions 2 '[1,0,0]' 'horizon'
+```
+
 ## Manage and export collections
 
-TinyVec automatically upgrades unversioned databases when opening them. It rejects databases with a newer schema version.
+TinyVec automatically upgrades older databases, including unversioned databases, when opening them. It rejects databases with a newer schema version.
 
-`collections` lists collections by name. `info` describes a single collection. Both report each collection's `name`, `dimension`, and `record_count` as JSON.
+`collections` lists collections by name. `info` describes a single collection. Both report the name, dimension, metric, and record count as JSON.
 
 ```sh
 ./tinyvec -db demo.db collections
@@ -86,7 +122,7 @@ TinyVec automatically upgrades unversioned databases when opening them. It rejec
 
 ## Back up and restore
 
-`backup` takes a consistent SQLite snapshot of all collections, records, and metadata indexes. `restore` checks the snapshot and writes it to a new database file. Both commands require a new destination path.
+`backup` takes a consistent SQLite snapshot that includes collection metrics, records, and indexes. `restore` checks the snapshot and writes it to a new database file. Both commands require a new destination path.
 
 ```sh
 ./tinyvec -db demo.db backup demo-backup.db
@@ -100,9 +136,13 @@ Import `github.com/Hrithik0112/TinyVec` and call `tinyvec.Open(ctx, path)` for d
 
 Records can be accessed with `Upsert`, `Get`, `Delete`, and `ListRecords`. Use `ImportJSONL` and `ExportJSONL` for collection-level transfers.
 
+Use `UpsertBatch`, `DeleteBatch`, `GetBatch`, and `SearchBatch` for batches. Use `CreateCollectionWithMetric` to select a metric. The persistent index exposes `BuildVectorIndex`, `VectorIndexInfo`, `SearchIndexed`, and `DropVectorIndex`. Use `SearchText` and `SearchHybrid` for text queries. Search methods accept the same `SearchOptions` wherever filtering is supported.
+
+SQLite runs in WAL mode with one writer connection and up to four reader connections per open database handle. Readers can keep a consistent snapshot while a writer commits. New read transactions see committed changes.
+
 ### Approximate search
 
-For repeated unfiltered queries, call `db.BuildApproxIndex(ctx, collection)` and then `index.Search(ctx, query, k)`. This opt-in Go API scans an in-memory snapshot of signed 8-bit vectors and returns approximate cosine scores. Build a new snapshot to include later writes. Use `db.Search` for exact scores or `db.SearchWithOptions` for metadata filtering.
+For repeated unfiltered cosine queries, call `db.BuildApproxIndex(ctx, collection)` and then `index.Search(ctx, query, k)`. This opt-in Go API scans an in-memory snapshot of signed 8-bit vectors and returns approximate cosine scores. Build a new snapshot to include later writes.
 
 ## Search benchmarks
 
@@ -110,8 +150,11 @@ Search scans the collection and retains only the top `k` matches while it runs. 
 
 `BenchmarkSearch` measures exact top-10 queries across ten combinations of up to 50,000 records and 1,536 dimensions. `BenchmarkApproxIndex` measures build time, query latency, and index payload size for 50,000 records at 384 dimensions. It reports recall at 10 against exact search across eight deterministic synthetic queries. The payload size excludes Go container overhead and spare capacity. Both benchmarks exclude dataset generation and import from the reported timings.
 
+`BenchmarkIVFSearch` compares exact and IVF query latency and recall@10 on filtered and unfiltered queries over the same clustered dataset. `BenchmarkMixedReadWrite` compares the WAL read pool with a single serialized connection using two exact searches and one batch write per iteration.
+
 ```sh
 go test ./...
 go test -run '^$' -bench BenchmarkSearch -benchmem -benchtime=10x
 go test -run '^$' -bench BenchmarkApproxIndex -benchmem -benchtime=10x
+go test -run '^$' -bench 'BenchmarkIVFSearch|BenchmarkMixedReadWrite' -benchmem -benchtime=10x
 ```

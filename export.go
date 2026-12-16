@@ -11,8 +11,8 @@ import (
 // ExportJSONL writes records in ascending ID order and returns the number of
 // complete records written. An error can leave partial output in destination.
 func (db *DB) ExportJSONL(ctx context.Context, collection string, destination io.Writer) (int, error) {
-	rows, err := db.conn.QueryContext(ctx, `
-		SELECT c.dimension, r.id, r.vector, r.metadata
+	rows, err := db.read.QueryContext(ctx, `
+		SELECT c.dimension, r.id, r.vector, r.metadata, r.text
 		FROM collections AS c LEFT JOIN records AS r ON r.collection = c.name
 		WHERE c.name = ? ORDER BY r.id`, collection)
 	if err != nil {
@@ -27,7 +27,8 @@ func (db *DB) ExportJSONL(ctx context.Context, collection string, destination io
 		var dimension int
 		var id sql.NullString
 		var blob, metadata []byte
-		if err := rows.Scan(&dimension, &id, &blob, &metadata); err != nil {
+		var text sql.NullString
+		if err := rows.Scan(&dimension, &id, &blob, &metadata, &text); err != nil {
 			return count, err
 		}
 		if !id.Valid {
@@ -37,7 +38,7 @@ func (db *DB) ExportJSONL(ctx context.Context, collection string, destination io
 		if err != nil {
 			return count, err
 		}
-		if err := encoder.Encode(Record{ID: id.String, Vector: vector, Metadata: metadata}); err != nil {
+		if err := encoder.Encode(Record{ID: id.String, Vector: vector, Metadata: metadata, Text: text.String}); err != nil {
 			return count, fmt.Errorf("write record %q: %w", id.String, err)
 		}
 		count++

@@ -87,7 +87,7 @@ func TestUnversionedMigrationAndBackupRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	want := []CollectionInfo{{Name: "archive", Dimension: 2, RecordCount: 2}, {Name: "empty", Dimension: 3}}
+	want := []CollectionInfo{{Name: "archive", Metric: MetricCosine, Dimension: 2, RecordCount: 2}, {Name: "empty", Metric: MetricCosine, Dimension: 3}}
 	if infos, err := restored.ListCollections(ctx); err != nil || !reflect.DeepEqual(infos, want) {
 		t.Fatalf("restored collections: %+v, %v", infos, err)
 	}

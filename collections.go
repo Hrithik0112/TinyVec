@@ -12,11 +12,12 @@ import (
 type CollectionInfo struct {
 	Name        string `json:"name"`
 	Dimension   int    `json:"dimension"`
+	Metric      Metric `json:"metric"`
 	RecordCount int64  `json:"record_count"`
 }
 
 const collectionInfoSQL = `
-	SELECT name, dimension, (SELECT COUNT(*) FROM records WHERE collection = c.name)
+	SELECT name, dimension, metric, (SELECT COUNT(*) FROM records WHERE collection = c.name)
 	FROM collections AS c`
 
 // RenameCollection changes a collection's name without changing its records.
@@ -81,7 +82,7 @@ func (db *DB) DropCollection(ctx context.Context, name string) error {
 
 // ListCollections returns all collections in ascending name order.
 func (db *DB) ListCollections(ctx context.Context) ([]CollectionInfo, error) {
-	rows, err := db.conn.QueryContext(ctx, collectionInfoSQL+` ORDER BY name`)
+	rows, err := db.read.QueryContext(ctx, collectionInfoSQL+` ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +90,7 @@ func (db *DB) ListCollections(ctx context.Context) ([]CollectionInfo, error) {
 	infos := make([]CollectionInfo, 0)
 	for rows.Next() {
 		var info CollectionInfo
-		if err := rows.Scan(&info.Name, &info.Dimension, &info.RecordCount); err != nil {
+		if err := rows.Scan(&info.Name, &info.Dimension, &info.Metric, &info.RecordCount); err != nil {
 			return nil, err
 		}
 		infos = append(infos, info)
@@ -103,8 +104,8 @@ func (db *DB) ListCollections(ctx context.Context) ([]CollectionInfo, error) {
 // CollectionInfo returns the dimension and record count for a named collection.
 func (db *DB) CollectionInfo(ctx context.Context, collection string) (CollectionInfo, error) {
 	var info CollectionInfo
-	err := db.conn.QueryRowContext(ctx, collectionInfoSQL+` WHERE name = ?`, collection).
-		Scan(&info.Name, &info.Dimension, &info.RecordCount)
+	err := db.read.QueryRowContext(ctx, collectionInfoSQL+` WHERE name = ?`, collection).
+		Scan(&info.Name, &info.Dimension, &info.Metric, &info.RecordCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CollectionInfo{}, fmt.Errorf("%w: %q", ErrCollectionNotFound, collection)
 	}
