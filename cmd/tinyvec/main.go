@@ -18,11 +18,15 @@ const usage = `Usage: tinyvec [-db path] <command>
 
 Commands:
   create <collection> <dimension>               Create a collection
+  collections                                  List collections
+  info <collection>                            Show dimension and record count
   upsert <collection> <record-json>             Insert or replace a record
   get <collection> <id>                         Read a record
   delete <collection> <id>                      Delete a record
   import <collection> <file|->                   Import JSONL (use - for stdin)
-  search <collection> <k> <vector-json>          Find the top k matches
+  export <collection>                           Export JSONL to stdout
+  search <collection> <k> <vector-json> [--where <object-json>]
+                                               Find the top k matches
 
 The default database path is tinyvec.db.
 `
@@ -72,27 +76,56 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 type operation func(context.Context, *tinyvec.DB) error
 
 func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer) (operation, error) {
-	argCount := 2
-	if name == "search" {
+	var argCount int
+	switch name {
+	case "collections":
+		argCount = 0
+	case "info", "export":
+		argCount = 1
+	case "create", "upsert", "get", "delete", "import":
+		argCount = 2
+	case "search":
 		argCount = 3
+		if len(args) == 5 && args[3] == "--where" {
+			argCount = 5
+		}
+	default:
+		return nil, fmt.Errorf("unknown command %q. Run tinyvec --help", name)
 	}
 	if len(args) != argCount {
 		return nil, fmt.Errorf("invalid arguments for %q. Run tinyvec --help", name)
 	}
-	collection, argument := args[0], args[1]
 	encoder := json.NewEncoder(stdout)
+	if name == "collections" {
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			collections, err := db.ListCollections(ctx)
+			if err != nil {
+				return err
+			}
+			return encoder.Encode(collections)
+		}, nil
+	}
+	collection := args[0]
 	switch name {
 	case "create":
-		dimension, err := strconv.Atoi(argument)
+		dimension, err := strconv.Atoi(args[1])
 		if err != nil || dimension <= 0 {
 			return nil, errors.New("dimension must be a positive integer")
 		}
 		return func(ctx context.Context, db *tinyvec.DB) error {
 			return db.CreateCollection(ctx, collection, dimension)
 		}, nil
+	case "info":
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			info, err := db.CollectionInfo(ctx, collection)
+			if err != nil {
+				return err
+			}
+			return encoder.Encode(info)
+		}, nil
 	case "upsert":
 		var record tinyvec.Record
-		if err := json.Unmarshal([]byte(argument), &record); err != nil {
+		if err := json.Unmarshal([]byte(args[1]), &record); err != nil {
 			return nil, fmt.Errorf("invalid record JSON: %w", err)
 		}
 		return func(ctx context.Context, db *tinyvec.DB) error {
@@ -100,7 +133,7 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 		}, nil
 	case "get":
 		return func(ctx context.Context, db *tinyvec.DB) error {
-			record, err := db.Get(ctx, collection, argument)
+			record, err := db.Get(ctx, collection, args[1])
 			if err != nil {
 				return err
 			}
@@ -108,9 +141,10 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 		}, nil
 	case "delete":
 		return func(ctx context.Context, db *tinyvec.DB) error {
-			return db.Delete(ctx, collection, argument)
+			return db.Delete(ctx, collection, args[1])
 		}, nil
 	case "import":
+		argument := args[1]
 		return func(ctx context.Context, db *tinyvec.DB) error {
 			source := stdin
 			if argument != "-" {
@@ -128,8 +162,13 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 			_, err = fmt.Fprintln(stdout, count)
 			return err
 		}, nil
+	case "export":
+		return func(ctx context.Context, db *tinyvec.DB) error {
+			_, err := db.ExportJSONL(ctx, collection, stdout)
+			return err
+		}, nil
 	case "search":
-		k, err := strconv.Atoi(argument)
+		k, err := strconv.Atoi(args[1])
 		if err != nil || k <= 0 {
 			return nil, errors.New("k must be a positive integer")
 		}
@@ -137,8 +176,17 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 		if err := json.Unmarshal([]byte(args[2]), &vector); err != nil {
 			return nil, fmt.Errorf("invalid vector JSON: %w", err)
 		}
+		var options tinyvec.SearchOptions
+		if len(args) == 5 {
+			if err := json.Unmarshal([]byte(args[4]), &options.Where); err != nil {
+				return nil, fmt.Errorf("invalid --where JSON: %w", err)
+			}
+			if options.Where == nil {
+				return nil, errors.New("--where must be a JSON object")
+			}
+		}
 		return func(ctx context.Context, db *tinyvec.DB) error {
-			matches, err := db.Search(ctx, collection, vector, k)
+			matches, err := db.SearchWithOptions(ctx, collection, vector, k, options)
 			if err != nil {
 				return err
 			}

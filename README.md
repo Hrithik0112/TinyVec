@@ -27,15 +27,42 @@ Each collection has a fixed vector dimension. Record IDs are unique within a col
 
 `import` reads one JSON record per nonblank line. Pass `-` as the filename to read from stdin. If any line fails, the entire import rolls back. The count includes repeated IDs when they occur in the input.
 
-`search` scores every record in the collection and returns up to `k` matches with their IDs, scores, and metadata. Higher scores rank first, and ties are sorted by ID. Vectors must have the collection's dimension, contain only finite numbers, and have at least one nonzero component. Both `k` and collection dimensions must be positive.
+By default, `search` scores every record in the collection and returns up to `k` matches with their IDs, scores, and metadata. Higher scores rank first, and ties are sorted by ID. Vectors must have the collection's dimension, contain only finite numbers, and have at least one nonzero component. Both `k` and collection dimensions must be positive.
+
+Use `--where` to restrict which records are scored. Every field in the filter object must match a top-level metadata field. Filter values can be strings, numbers, booleans, or `null`. Numbers compare by numeric value, and a `null` filter matches only an explicit JSON `null`. An empty filter matches all records.
+
+```sh
+./tinyvec -db demo.db search directions 2 '[1,0,0]' --where '{"label":"Northeast"}'
+```
+
+## Inspect and export collections
+
+`collections` lists collections by name. `info` describes a single collection. Both report each collection's `name`, `dimension`, and `record_count` as JSON.
+
+```sh
+./tinyvec -db demo.db collections
+./tinyvec -db demo.db info directions
+```
+
+`export` writes one record per line to stdout in ascending ID order. Create a destination collection with the same dimension before importing an export.
+
+```sh
+./tinyvec -db demo.db export directions > directions.jsonl
+./tinyvec -db copy.db create directions 3
+./tinyvec -db copy.db import directions directions.jsonl
+```
 
 ## Go package
 
-Import `github.com/Hrithik0112/TinyVec` and call `tinyvec.Open(ctx, path)` for direct access to the same engine. The returned database supports `CreateCollection`, `Upsert`, `Get`, `Delete`, `ImportJSONL`, and `Search`. Call `Close` when you are done.
+Import `github.com/Hrithik0112/TinyVec` and call `tinyvec.Open(ctx, path)` for direct access to the same engine. Use `CreateCollection`, `ListCollections`, and `CollectionInfo` to manage and inspect collections. The database also supports `Upsert`, `Get`, `Delete`, `ImportJSONL`, `ExportJSONL`, and `Search`. Use `SearchWithOptions` with `SearchOptions.Where` to pass metadata fields as `map[string]json.RawMessage`. Call `Close` when you are done.
+
+## Search benchmarks
 
 Search scans the collection and retains only the top `k` matches while it runs. For `n` records of dimension `d`, scoring takes `O(n × d)` work, and maintaining the top matches takes up to `O(n log k)` work when `k` is greater than one.
 
+`BenchmarkSearch` measures exact top-10 queries across ten combinations of up to 50,000 records and 1,536 dimensions. The measured time excludes dataset generation and import. To evaluate a future approximate index, run both methods on the same data and queries and use exact results as the reference for recall at 10.
+
 ```sh
 go test ./...
-go test -run '^$' -bench BenchmarkSearch -benchmem
+go test -run '^$' -bench BenchmarkSearch -benchmem -benchtime=10x
 ```

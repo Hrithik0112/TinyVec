@@ -1,13 +1,14 @@
 package tinyvec_test
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -139,18 +140,33 @@ func TestValidationAndImportRollback(t *testing.T) {
 }
 
 func BenchmarkSearch(b *testing.B) {
-	const dimension = 128
 	ctx := context.Background()
-	for _, size := range []int{100, 1000, 10000} {
-		b.Run(fmt.Sprintf("%d_records", size), func(b *testing.B) {
-			db := openDB(b, filepath.Join(b.TempDir(), "bench.db"))
+	for _, scenario := range []struct{ size, dimension int }{
+		{100, 128}, {1000, 128}, {10000, 128},
+		{1000, 384}, {10000, 384}, {50000, 384},
+		{1000, 768}, {10000, 768},
+		{1000, 1536}, {10000, 1536},
+	} {
+		size, dimension := scenario.size, scenario.dimension
+		b.Run(fmt.Sprintf("%d_records/%d_dims", size, dimension), func(b *testing.B) {
+			dir := b.TempDir()
+			db := openDB(b, filepath.Join(dir, "bench.db"))
 			if err := db.CreateCollection(ctx, "vectors", dimension); err != nil {
 				b.Fatal(err)
 			}
+			input, err := os.Create(filepath.Join(dir, "vectors.jsonl"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer input.Close()
 			rng := rand.New(rand.NewPCG(1, 2))
-			vector := make([]float32, dimension)
-			var input bytes.Buffer
-			encoder := json.NewEncoder(&input)
+			query := make(tinyvec.Vector, dimension)
+			for j := range query {
+				query[j] = 2*rng.Float32() - 1
+			}
+			vector := make(tinyvec.Vector, dimension)
+			buffer := bufio.NewWriter(input)
+			encoder := json.NewEncoder(buffer)
 			for i := range size {
 				for j := range vector {
 					vector[j] = 2*rng.Float32() - 1
@@ -159,14 +175,20 @@ func BenchmarkSearch(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			if _, err := db.ImportJSONL(ctx, "vectors", &input); err != nil {
+			if err := buffer.Flush(); err != nil {
 				b.Fatal(err)
+			}
+			if _, err := input.Seek(0, 0); err != nil {
+				b.Fatal(err)
+			}
+			if count, err := db.ImportJSONL(ctx, "vectors", input); err != nil || count != size {
+				b.Fatalf("import returned %d, %v", count, err)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := db.Search(ctx, "vectors", vector, 10); err != nil {
-					b.Fatal(err)
+				if matches, err := db.Search(ctx, "vectors", query, 10); err != nil || len(matches) != 10 {
+					b.Fatalf("search returned %d matches, %v", len(matches), err)
 				}
 			}
 		})
