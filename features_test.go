@@ -109,3 +109,93 @@ func TestCollectionInspectionAndExportRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip export returned %d, %v, %s", count, err, copied.String())
 	}
 }
+
+func TestListRecordsPagination(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t, filepath.Join(t.TempDir(), "pages.db"))
+	for _, name := range []string{"docs", "empty"} {
+		if err := db.CreateCollection(ctx, name, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input := `{"id":"c","vector":[1,0]}
+{"id":"b","vector":[0,1],"metadata":null}
+{"id":"a","vector":[1,1],"metadata":{"label":"first"}}`
+	if _, err := db.ImportJSONL(ctx, "docs", strings.NewReader(input)); err != nil {
+		t.Fatal(err)
+	}
+	first, err := db.ListRecords(ctx, "docs", "", 2)
+	want := tinyvec.RecordPage{Records: []tinyvec.RecordSummary{
+		{ID: "a", Metadata: json.RawMessage(`{"label":"first"}`)},
+		{ID: "b", Metadata: json.RawMessage(`null`)},
+	}, NextAfter: "b"}
+	if err != nil || !reflect.DeepEqual(first, want) {
+		t.Fatalf("first page = %+v, %v", first, err)
+	}
+	if err := db.Delete(ctx, "docs", first.NextAfter); err != nil {
+		t.Fatal(err)
+	}
+	last, err := db.ListRecords(ctx, "docs", first.NextAfter, 1)
+	if err != nil || len(last.Records) != 1 || last.Records[0].ID != "c" || last.NextAfter != "" {
+		t.Fatalf("last page = %+v, %v", last, err)
+	}
+	if page, err := db.ListRecords(ctx, "docs", "c", 1); err != nil || page.Records == nil || len(page.Records) != 0 {
+		t.Fatalf("page beyond the last ID = %+v, %v", page, err)
+	}
+	if page, err := db.ListRecords(ctx, "empty", "", 1); err != nil || page.Records == nil || len(page.Records) != 0 {
+		t.Fatalf("empty collection page = %+v, %v", page, err)
+	}
+	if _, err := db.ListRecords(ctx, "missing", "", 1); !errors.Is(err, tinyvec.ErrCollectionNotFound) {
+		t.Fatalf("missing collection = %v", err)
+	}
+	if _, err := db.ListRecords(ctx, "docs", "", 0); err == nil {
+		t.Fatal("accepted zero limit")
+	}
+}
+
+func TestApproxIndexSnapshot(t *testing.T) {
+	ctx := context.Background()
+	db := openDB(t, filepath.Join(t.TempDir(), "approx.db"))
+	if _, err := db.BuildApproxIndex(ctx, "missing"); !errors.Is(err, tinyvec.ErrCollectionNotFound) {
+		t.Fatalf("missing collection = %v", err)
+	}
+	if err := db.CreateCollection(ctx, "docs", 2); err != nil {
+		t.Fatal(err)
+	}
+	input := `{"id":"b","vector":[1,0]}
+{"id":"a","vector":[1,0],"metadata":{"label":"original"}}
+{"id":"opposite","vector":[-1,0]}`
+	if _, err := db.ImportJSONL(ctx, "docs", strings.NewReader(input)); err != nil {
+		t.Fatal(err)
+	}
+	index, err := db.BuildApproxIndex(ctx, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := tinyvec.Vector{1, 0}
+	want, err := db.Search(ctx, "docs", query, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Delete(ctx, "docs", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		actual, err := index.Search(ctx, query, 2)
+		if err != nil || !reflect.DeepEqual(actual, want) {
+			t.Fatalf("approximate search = %+v, %v, want %+v", actual, err, want)
+		}
+		actual[0].Metadata[0] = '!'
+	}
+	if _, err := index.Search(ctx, tinyvec.Vector{0, 0}, 2); err == nil {
+		t.Fatal("accepted zero vector")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := index.Search(canceled, query, 2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled search = %v", err)
+	}
+}

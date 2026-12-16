@@ -149,41 +149,7 @@ func BenchmarkSearch(b *testing.B) {
 	} {
 		size, dimension := scenario.size, scenario.dimension
 		b.Run(fmt.Sprintf("%d_records/%d_dims", size, dimension), func(b *testing.B) {
-			dir := b.TempDir()
-			db := openDB(b, filepath.Join(dir, "bench.db"))
-			if err := db.CreateCollection(ctx, "vectors", dimension); err != nil {
-				b.Fatal(err)
-			}
-			input, err := os.Create(filepath.Join(dir, "vectors.jsonl"))
-			if err != nil {
-				b.Fatal(err)
-			}
-			defer input.Close()
-			rng := rand.New(rand.NewPCG(1, 2))
-			query := make(tinyvec.Vector, dimension)
-			for j := range query {
-				query[j] = 2*rng.Float32() - 1
-			}
-			vector := make(tinyvec.Vector, dimension)
-			buffer := bufio.NewWriter(input)
-			encoder := json.NewEncoder(buffer)
-			for i := range size {
-				for j := range vector {
-					vector[j] = 2*rng.Float32() - 1
-				}
-				if err := encoder.Encode(tinyvec.Record{ID: fmt.Sprint(i), Vector: vector}); err != nil {
-					b.Fatal(err)
-				}
-			}
-			if err := buffer.Flush(); err != nil {
-				b.Fatal(err)
-			}
-			if _, err := input.Seek(0, 0); err != nil {
-				b.Fatal(err)
-			}
-			if count, err := db.ImportJSONL(ctx, "vectors", input); err != nil || count != size {
-				b.Fatalf("import returned %d, %v", count, err)
-			}
+			db, query := benchmarkCollection(b, size, dimension)
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -193,4 +159,105 @@ func BenchmarkSearch(b *testing.B) {
 			}
 		})
 	}
+}
+
+func benchmarkCollection(b *testing.B, size, dimension int) (*tinyvec.DB, tinyvec.Vector) {
+	b.Helper()
+	ctx := context.Background()
+	dir := b.TempDir()
+	db := openDB(b, filepath.Join(dir, "bench.db"))
+	if err := db.CreateCollection(ctx, "vectors", dimension); err != nil {
+		b.Fatal(err)
+	}
+	input, err := os.Create(filepath.Join(dir, "vectors.jsonl"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer input.Close()
+	rng := rand.New(rand.NewPCG(1, 2))
+	query := make(tinyvec.Vector, dimension)
+	for j := range query {
+		query[j] = 2*rng.Float32() - 1
+	}
+	vector := make(tinyvec.Vector, dimension)
+	buffer := bufio.NewWriter(input)
+	encoder := json.NewEncoder(buffer)
+	for i := range size {
+		for j := range vector {
+			vector[j] = 2*rng.Float32() - 1
+		}
+		if err := encoder.Encode(tinyvec.Record{ID: fmt.Sprint(i), Vector: vector}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := buffer.Flush(); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := input.Seek(0, 0); err != nil {
+		b.Fatal(err)
+	}
+	if count, err := db.ImportJSONL(ctx, "vectors", input); err != nil || count != size {
+		b.Fatalf("import returned %d, %v", count, err)
+	}
+	return db, query
+}
+
+func BenchmarkApproxIndex(b *testing.B) {
+	const size, dimension, k, queryCount = 50000, 384, 10, 8
+	ctx := context.Background()
+	db, _ := benchmarkCollection(b, size, dimension)
+
+	b.Run("build", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := db.BuildApproxIndex(ctx, "vectors"); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("search", func(b *testing.B) {
+		index, err := db.BuildApproxIndex(ctx, "vectors")
+		if err != nil {
+			b.Fatal(err)
+		}
+		rng := rand.New(rand.NewPCG(3, 4))
+		queries := make([]tinyvec.Vector, queryCount)
+		hits := 0
+		for i := range queries {
+			query := make(tinyvec.Vector, dimension)
+			for j := range query {
+				query[j] = 2*rng.Float32() - 1
+			}
+			queries[i] = query
+			expected, err := db.Search(ctx, "vectors", query, k)
+			if err != nil {
+				b.Fatal(err)
+			}
+			actual, err := index.Search(ctx, query, k)
+			if err != nil || len(actual) != k {
+				b.Fatalf("approximate search returned %d matches, %v", len(actual), err)
+			}
+			exactIDs := make(map[string]bool, k)
+			for _, match := range expected {
+				exactIDs[match.ID] = true
+			}
+			for _, match := range actual {
+				if exactIDs[match.ID] {
+					hits++
+				}
+			}
+		}
+
+		b.ReportAllocs()
+		payloadBytes := index.PayloadBytes()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := index.Search(ctx, queries[i%queryCount], k); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.ReportMetric(float64(hits)/float64(k*queryCount), "recall@10")
+		b.ReportMetric(float64(payloadBytes), "payload_B")
+	})
 }

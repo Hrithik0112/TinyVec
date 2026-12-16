@@ -20,6 +20,7 @@ Commands:
   create <collection> <dimension>               Create a collection
   collections                                  List collections
   info <collection>                            Show dimension and record count
+  list <collection> [--limit <n>] [--after <id>]   List record IDs and metadata
   upsert <collection> <record-json>             Insert or replace a record
   get <collection> <id>                         Read a record
   delete <collection> <id>                      Delete a record
@@ -76,6 +77,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) 
 type operation func(context.Context, *tinyvec.DB) error
 
 func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer) (operation, error) {
+	if name == "list" {
+		return parseListCommand(args, stdout)
+	}
 	var argCount int
 	switch name {
 	case "collections":
@@ -195,4 +199,31 @@ func parseCommand(name string, args []string, stdin io.Reader, stdout io.Writer)
 	default:
 		return nil, fmt.Errorf("unknown command %q. Run tinyvec --help", name)
 	}
+}
+
+func parseListCommand(args []string, stdout io.Writer) (operation, error) {
+	if len(args) == 0 {
+		return nil, errors.New("list requires a collection. Run tinyvec --help")
+	}
+	flags := flag.NewFlagSet("list", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	limit := flags.Int("limit", 50, "maximum number of records")
+	after := flags.String("after", "", "start after this record ID")
+	if err := flags.Parse(args[1:]); err != nil {
+		return nil, err
+	}
+	if flags.NArg() != 0 {
+		return nil, errors.New("invalid arguments for list. Run tinyvec --help")
+	}
+	if *limit <= 0 {
+		return nil, errors.New("limit must be positive")
+	}
+	collection := args[0]
+	return func(ctx context.Context, db *tinyvec.DB) error {
+		page, err := db.ListRecords(ctx, collection, *after, *limit)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(page)
+	}, nil
 }

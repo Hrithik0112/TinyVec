@@ -184,18 +184,21 @@ func (db *DB) Get(ctx context.Context, collection, id string) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	vector, err := decodeVector(id, blob, dimension)
+	vector, err := decodeVector(id, blob, dimension, nil)
 	if err != nil {
 		return Record{}, err
 	}
 	return Record{ID: id, Vector: vector, Metadata: metadata}, nil
 }
 
-func decodeVector(id string, blob []byte, dimension int) (Vector, error) {
+func decodeVector(id string, blob []byte, dimension int, vector Vector) (Vector, error) {
 	if len(blob)%4 != 0 || len(blob)/4 != dimension {
 		return nil, fmt.Errorf("record %q has an invalid stored vector", id)
 	}
-	vector := make(Vector, dimension)
+	if cap(vector) < dimension {
+		vector = make(Vector, dimension)
+	}
+	vector = vector[:dimension]
 	for i := range vector {
 		vector[i] = decodeComponent(blob[i*4:])
 	}

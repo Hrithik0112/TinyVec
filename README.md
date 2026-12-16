@@ -44,6 +44,13 @@ Use `--where` to restrict which records are scored. Every field in the filter ob
 ./tinyvec -db demo.db info directions
 ```
 
+`list` returns IDs and metadata in ascending ID order, with a default page size of 50. Pass the response's `next_after` value as `--after` to fetch the next page. The last page omits `next_after`. Each page reads the current database state.
+
+```sh
+./tinyvec -db demo.db list directions --limit 2
+./tinyvec -db demo.db list directions --limit 2 --after northeast
+```
+
 `export` writes one record per line to stdout in ascending ID order. Create a destination collection with the same dimension before importing an export.
 
 ```sh
@@ -54,15 +61,20 @@ Use `--where` to restrict which records are scored. Every field in the filter ob
 
 ## Go package
 
-Import `github.com/Hrithik0112/TinyVec` and call `tinyvec.Open(ctx, path)` for direct access to the same engine. Use `CreateCollection`, `ListCollections`, and `CollectionInfo` to manage and inspect collections. The database also supports `Upsert`, `Get`, `Delete`, `ImportJSONL`, `ExportJSONL`, and `Search`. Use `SearchWithOptions` with `SearchOptions.Where` to pass metadata fields as `map[string]json.RawMessage`. Call `Close` when you are done.
+Import `github.com/Hrithik0112/TinyVec` and call `tinyvec.Open(ctx, path)` for direct access to the same engine. Use `CreateCollection`, `ListCollections`, and `CollectionInfo` to manage and inspect collections. The database also supports `Upsert`, `Get`, `Delete`, `ListRecords`, `ImportJSONL`, `ExportJSONL`, and `Search`. Use `SearchWithOptions` with `SearchOptions.Where` to pass metadata fields as `map[string]json.RawMessage`. Call `Close` when you are done.
+
+### Approximate search
+
+For repeated unfiltered queries, call `db.BuildApproxIndex(ctx, collection)` and then `index.Search(ctx, query, k)`. This opt-in Go API scans an in-memory snapshot of signed 8-bit vectors and returns approximate cosine scores. Build a new snapshot to include later writes. Use `db.Search` for exact scores or `db.SearchWithOptions` for metadata filtering.
 
 ## Search benchmarks
 
 Search scans the collection and retains only the top `k` matches while it runs. For `n` records of dimension `d`, scoring takes `O(n × d)` work, and maintaining the top matches takes up to `O(n log k)` work when `k` is greater than one.
 
-`BenchmarkSearch` measures exact top-10 queries across ten combinations of up to 50,000 records and 1,536 dimensions. The measured time excludes dataset generation and import. To evaluate a future approximate index, run both methods on the same data and queries and use exact results as the reference for recall at 10.
+`BenchmarkSearch` measures exact top-10 queries across ten combinations of up to 50,000 records and 1,536 dimensions. `BenchmarkApproxIndex` measures build time, query latency, and index payload size for 50,000 records at 384 dimensions. It reports recall at 10 against exact search across eight deterministic synthetic queries. The payload size excludes Go container overhead and spare capacity. Both benchmarks exclude dataset generation and import from the reported timings.
 
 ```sh
 go test ./...
 go test -run '^$' -bench BenchmarkSearch -benchmem -benchtime=10x
+go test -run '^$' -bench BenchmarkApproxIndex -benchmem -benchtime=10x
 ```
