@@ -43,8 +43,24 @@ type Match struct {
 // Search scores every record in the collection and returns up to k matches,
 // ordered by decreasing cosine similarity and then by ascending ID.
 func (db *DB) Search(ctx context.Context, collection string, vector []float32, k int) ([]Match, error) {
+	return db.SearchWithOptions(ctx, collection, vector, k, SearchOptions{})
+}
+
+// SearchOptions controls which records are eligible for ranking.
+type SearchOptions struct {
+	// Where matches top-level metadata fields against JSON scalar values.
+	// All fields must match. A missing field differs from an explicit null.
+	Where map[string]json.RawMessage
+}
+
+// SearchWithOptions ranks eligible records by the same order as Search.
+func (db *DB) SearchWithOptions(ctx context.Context, collection string, vector []float32, k int, options SearchOptions) ([]Match, error) {
 	if k <= 0 {
 		return nil, errors.New("k must be positive")
+	}
+	filter, err := compileMetadataFilter(options.Where)
+	if err != nil {
+		return nil, err
 	}
 	dimension, err := collectionDimension(ctx, db.conn, collection)
 	if err != nil {
@@ -67,6 +83,9 @@ func (db *DB) Search(ctx context.Context, collection string, vector []float32, k
 		var storedNorm float64
 		if err := rows.Scan(&candidate.ID, &blob, &storedNorm, &metadata); err != nil {
 			return nil, err
+		}
+		if !filter.matches(metadata) {
+			continue
 		}
 		if len(blob)%4 != 0 || len(blob)/4 != dimension {
 			return nil, fmt.Errorf("record %q has an invalid stored vector", candidate.ID)
