@@ -35,13 +35,38 @@ Use `--where` to restrict which records are scored. Every field in the filter ob
 ./tinyvec -db demo.db search directions 2 '[1,0,0]' --where '{"label":"Northeast"}'
 ```
 
-## Inspect and export collections
+Use `--filter` for expressions. A comparison contains `field` and one operator. `eq` matches a scalar, `in` takes a list of scalars, `lt`/`lte`/`gt`/`gte` compare numbers without rounding, and `exists` takes a boolean. An explicit `null` or a compound value counts as present for `exists`. `and` and `or` take arrays of expressions, and `not` takes one expression. If you pass both `--where` and `--filter`, both must match.
+
+```sh
+./tinyvec -db demo.db search directions 2 '[1,0,0]' --filter '{"and":[{"field":"label","in":["East","Northeast"]},{"not":{"field":"archived","eq":true}}]}'
+```
+
+Create indexes for top-level metadata fields you filter on frequently. An index covers that field across all collections, and SQLite maintains it as records change. Filtered search can use the index to select candidate records before reading their vectors.
+
+```sh
+./tinyvec -db demo.db index-create label
+./tinyvec -db demo.db indexes
+./tinyvec -db demo.db index-drop label
+```
+
+## Manage and export collections
+
+TinyVec automatically upgrades unversioned databases when opening them. It rejects databases with a newer schema version.
 
 `collections` lists collections by name. `info` describes a single collection. Both report each collection's `name`, `dimension`, and `record_count` as JSON.
 
 ```sh
 ./tinyvec -db demo.db collections
 ./tinyvec -db demo.db info directions
+```
+
+`rename` moves a collection and its records to a new name in one transaction. `drop` removes the collection and every record in it.
+
+```sh
+./tinyvec -db demo.db rename directions compass
+./tinyvec -db demo.db rename compass directions
+./tinyvec -db demo.db create scratch 3
+./tinyvec -db demo.db drop scratch
 ```
 
 `list` returns IDs and metadata in ascending ID order, with a default page size of 50. Pass the response's `next_after` value as `--after` to fetch the next page. The last page omits `next_after`. Each page reads the current database state.
@@ -59,9 +84,21 @@ Use `--where` to restrict which records are scored. Every field in the filter ob
 ./tinyvec -db copy.db import directions directions.jsonl
 ```
 
+## Back up and restore
+
+`backup` takes a consistent SQLite snapshot of all collections, records, and metadata indexes. `restore` checks the snapshot and writes it to a new database file. Both commands require a new destination path.
+
+```sh
+./tinyvec -db demo.db backup demo-backup.db
+./tinyvec -db restored.db restore demo-backup.db
+./tinyvec -db restored.db collections
+```
+
 ## Go package
 
-Import `github.com/Hrithik0112/TinyVec` and call `tinyvec.Open(ctx, path)` for direct access to the same engine. Use `CreateCollection`, `ListCollections`, and `CollectionInfo` to manage and inspect collections. The database also supports `Upsert`, `Get`, `Delete`, `ListRecords`, `ImportJSONL`, `ExportJSONL`, and `Search`. Use `SearchWithOptions` with `SearchOptions.Where` to pass metadata fields as `map[string]json.RawMessage`. Call `Close` when you are done.
+Import `github.com/Hrithik0112/TinyVec` and call `tinyvec.Open(ctx, path)` for direct access to the same engine. The database supports `CreateCollection`, `RenameCollection`, `DropCollection`, `ListCollections`, and `CollectionInfo` for collection management. Use `SearchWithOptions` with `SearchOptions.Where` for equality filters or `SearchOptions.Filter` for a JSON expression. Manage indexes with `CreateMetadataIndex`, `ListMetadataIndexes`, and `DropMetadataIndex`. Use `db.Backup(ctx, destination)` and `tinyvec.Restore(ctx, source, destination)` to copy a whole database. Call `Close` when you are done.
+
+Records can be accessed with `Upsert`, `Get`, `Delete`, and `ListRecords`. Use `ImportJSONL` and `ExportJSONL` for collection-level transfers.
 
 ### Approximate search
 
